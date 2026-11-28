@@ -219,6 +219,18 @@ namespace tiles3d
         /// box during load - so it cannot be recomputed correctly afterwards.
         mutable std::optional<math::Mat4> model_matrix_;
 
+        /// Render-frame origin baked into model_matrix_ for datasets that carry their position
+        /// in b3dm RTC_CENTER instead of a declared transform. Such coordinates are ECEF-sized,
+        /// so leaving them at full magnitude lets float32 quantise each tile's content root
+        /// independently - cracks at tile borders and a campus that jitters as the camera moves.
+        /// Anchoring at the dataset centre (in double) makes every number that reaches Godot
+        /// dataset-sized while the camera framing is shifted by the same amount.
+        mutable math::Vec3 implicit_origin_ = math::Vec3( 0.0 );
+        mutable bool implicit_origin_active_ = false;
+        /// Whether `dataset_up_axis` was filled by the anchoring code rather than by the user,
+        /// so a dataset switch can clear it without discarding an explicit override.
+        bool dataset_up_axis_auto_set_ = false;
+
         godot::MeshInstance3D *debug_mesh = nullptr;
 
         // ---- traversal state, rebuilt every frame ----
@@ -555,6 +567,10 @@ namespace tiles3d
         godot::Vector3 get_dataset_center_local() const;
         /// The dataset centre through the frame as it is NOW; see the note on dataset_center_raw_.
         math::Vec3 current_dataset_center_local() const;
+        /// The same centre WITHOUT the implicit origin shift. Consumers that use its magnitude
+        /// to recognise ECEF-authored data need it: after anchoring, such data sits near zero,
+        /// and a test on that would silently swap the geodetic up for world +Y.
+        math::Vec3 unrebased_dataset_center_local() const;
         /// Distance from the Georeference3D anchor to the dataset centre, metres. -1 when
         /// there is no Georeference3D.
         double get_anchor_separation() const;

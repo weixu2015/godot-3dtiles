@@ -694,7 +694,7 @@ namespace tiles3d
     }
 
     ContentNode assembleContentNode( const PreparedContent &prepared,
-                                     const math::Mat4 &worldMatrix )
+                                     const math::Mat4 &placementMatrix )
     {
         ContentNode result;
 
@@ -706,7 +706,12 @@ namespace tiles3d
 
         Node3D *gltfRoot = memnew( Node3D );
         gltfRoot->set_name( "Content" );
-        gltfRoot->set_transform( toGodotTransform( prepared.rootTransform ) );
+        // placementMatrix already contains the content root (up-axis correction plus
+        // RTC_CENTER), folded into the tile's world matrix and the implicit render origin in
+        // double before the single float32 narrowing below. Leaving the root at identity is
+        // what keeps a second, Earth-magnitude translation out of the renderer's transform
+        // chain - that second narrowing is where adjacent tiles used to crack apart.
+        gltfRoot->set_transform( godot::Transform3D() );
 
         for ( const PreparedMeshNode &meshNode : prepared.nodes )
         {
@@ -742,7 +747,7 @@ namespace tiles3d
 
         Node3D *wrapper = memnew( Node3D );
         wrapper->set_name( "TileContent" );
-        wrapper->set_transform( toGodotTransform( worldMatrix ) );
+        wrapper->set_transform( toGodotTransform( placementMatrix ) );
         wrapper->add_child( gltfRoot );
 
         result.node = wrapper;
@@ -758,7 +763,7 @@ namespace tiles3d
         // runs on a worker thread.
         const DecodedTileContent decoded = decodeTileContent( bytes );
         const PreparedContent prepared = prepareContentResources( decoded, upAxis );
-        return assembleContentNode( prepared, worldMatrix );
+        return assembleContentNode( prepared, math::multiply( worldMatrix, prepared.rootTransform ) );
     }
 
 } // namespace tiles3d

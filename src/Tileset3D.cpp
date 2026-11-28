@@ -76,6 +76,18 @@ namespace tiles3d
     constexpr double kFramingMargin = 1.15;
     /// Frames between rebuilds of the debug wireframe while the aid is on.
     constexpr int kDebugMeshRefreshFrames = 15;
+    /// A dataset centre beyond this is ECEF-sized, not dataset-sized. Only used to decide
+    /// whether the implicit frame needs an origin anchor - never to infer georeferencing.
+    constexpr double kImplicitOriginThreshold = 1.0e5;
+
+    /// An affine matrix that translates by `offset`. GLM has no translate() dmat4 helper in the
+    /// version vendored here, so the column is written directly (column-major, w = 1).
+    math::Mat4 translation_matrix( const math::Vec3 &offset )
+    {
+        math::Mat4 result = math::identity();
+        result[3] = math::Vec4( offset.x, offset.y, offset.z, 1.0 );
+        return result;
+    }
 
     /// Monotonic seconds, for the request deadline and the socket idle limit. Time::get_ticks_msec
     /// is monotonic where OS::get_ticks_usec is wall-clock, and this is a duration, not a date.
@@ -911,6 +923,9 @@ namespace tiles3d
         const bool rootHasRegion = root->boundingVolume.has_value() &&
             root->boundingVolume->type == math::BoundingVolume::Type::Region;
 
+        math::Mat4 base;
+        math::Vec3 datasetCenter;
+
         if ( rootHasRegion || root->hasDeclaredTransform )
         {
             const math::Vec3 rootCenter =
@@ -921,16 +936,46 @@ namespace tiles3d
 
             const math::Mat4 enuToEcef = math::eastNorthUpToFixedFrame( ecefCenter );
             const math::Mat4 ecefToEnu = math::invert( enuToEcef );
-            const math::Mat4 model = math::multiply( z_up_to_y_up(), ecefToEnu );
+            base = math::multiply( z_up_to_y_up(), ecefToEnu );
+            // A region bypasses the tile transform chain; a declared transform does not.
+            datasetCenter = rootHasRegion
+                                ? math::transformPoint( base, rootCenter )
+                                : math::transformPoint( math::multiply( base, root->transform ),
+                                                        rootCenter );
+        }
+        else
+        {
+            // Authored in its own space: mirror the reference's inverse(rootTransform). This is
+            // always a well-defined affine transform, so it can never inject NaNs.
+            base = math::invert( root->transform );
+            datasetCenter =
+                root->boundingVolume.has_value()
+                    ? math::transformPoint( math::multiply( base, root->transform ),
+                                            math::boundingVolumeCenter( *root->boundingVolume ) )
+                    : math::Vec3( 0.0 );
+        }
+
+        // A dataset whose position lives in b3dm RTC_CENTER (rather than in a declared
+        // transform) is authored at ECEF magnitude. Its content root translation is then a
+        // float32 node transform of ~6.4e6 m - 0.5 m quantisation, independently per tile,
+        // which is what cracks adjacent tiles and makes a close-up camera jitter. Anchor the
+        // implicit render frame at the dataset centre in double instead: every tile matrix,
+        // the framing pose and the camera script's pivot are then expressed at dataset scale.
+        // The georeference branch above is left alone: there the origin is a scene author's
+        // choice, and the floating-origin controller already rebases it.
+        if ( glm::length( datasetCenter ) > kImplicitOriginThreshold )
+        {
+            implicit_origin_ = datasetCenter;
+            implicit_origin_active_ = true;
+            const math::Mat4 model = math::multiply( translation_matrix( -implicit_origin_ ), base );
             model_matrix_ = model;
             return model;
         }
 
-        // Authored in its own space: mirror the reference's inverse(rootTransform). This is
-        // always a well-defined affine transform, so it can never inject NaNs.
-        const math::Mat4 model = math::invert( root->transform );
-        model_matrix_ = model;
-        return model;
+        implicit_origin_active_ = false;
+        implicit_origin_ = math::Vec3( 0.0 );
+        model_matrix_ = base;
+        return base;
     }
 
     bool Tileset3D::configuration_is_valid() const
@@ -1049,10 +1094,14 @@ namespace tiles3d
             // dvec3 hands back 3.0 for a vector of 6.37e6, which made the ECEF test below
             // always fail and silently framed every dataset with a world +Y up. The free
             // function is what normalizeSafe() uses, and it is right.
-            const double radial_length = glm::length( dataset_center_ );
+            // Use the UNANCHORED centre. Once the implicit render origin is baked in, an
+            // ECEF-authored dataset sits at the node origin and the magnitude test below
+            // would hand every such dataset a world +Y up instead of its geodetic up.
+            const math::Vec3 radial = unrebased_dataset_center_local();
+            const double radial_length = glm::length( radial );
             up_axis = radial_length > 1.0e6
                           ? get_global_transform().basis.xform(
-                                toGodotVector( math::normalizeSafe( dataset_center_ ) ) )
+                                toGodotVector( math::normalizeSafe( radial ) ) )
                           : godot::Vector3( 0.0f, 1.0f, 0.0f );
         }
         up_axis = up_axis.normalized();
@@ -1354,6 +1403,13 @@ namespace tiles3d
         tiles_rendered_once_ = false;
         framing_released_emitted_ = false;
         model_matrix_.reset();
+        implicit_origin_ = math::Vec3( 0.0 );
+        implicit_origin_active_ = false;
+        if ( dataset_up_axis_auto_set_ )
+        {
+            dataset_up_axis = godot::Vector3( 0.0f, 0.0f, 0.0f );
+            dataset_up_axis_auto_set_ = false;
+        }
     }
 
     void Tileset3D::release_content( core::Tile &tile )
@@ -1371,6 +1427,7 @@ namespace tiles3d
         node->queue_free();
 
         tile.contentUserData = nullptr;
+        tile.contentMatrix.reset();
         tile.contentState = core::ContentState::Unloaded;
     }
 
@@ -1485,6 +1542,17 @@ namespace tiles3d
         dataset_center_raw_ = root_center_raw;
         dataset_root_is_region_ = root_is_region;
         dataset_center_ = current_dataset_center_local();
+
+        // With the render origin anchored at the dataset, `dataset_center_local` is now small.
+        // Any consumer that used its magnitude to detect ECEF-authored data (the demo's orbit
+        // script included) would otherwise swap the geodetic up for world +Y. Publish the
+        // geodetic up explicitly instead, computed from the unanchored centre.
+        if ( implicit_origin_active_ && dataset_up_axis.length_squared() < 1e-12f )
+        {
+            dataset_up_axis =
+                toGodotVector( math::normalizeSafe( unrebased_dataset_center_local() ) );
+            dataset_up_axis_auto_set_ = true;
+        }
 
         // The same composition for the eight corners, which is what the editor framing
         // actually fits: a sphere of the root's radius is not a bound on a box, because a
@@ -1711,6 +1779,17 @@ namespace tiles3d
             translation.y += delta.y;
             translation.z += delta.z;
 
+            // The content placement is the matrix actually written to the node, so it has to
+            // receive the same origin delta - otherwise the very next visibility sync would
+            // put the content back at the old anchor.
+            if ( tile->contentMatrix.has_value() )
+            {
+                math::Vec4 &contentTranslation = ( *tile->contentMatrix )[3];
+                contentTranslation.x += delta.x;
+                contentTranslation.y += delta.y;
+                contentTranslation.z += delta.z;
+            }
+
             // The cached matrix is updated for every loaded tile - that is arithmetic, and it is
             // the matrix sync_content_visibility() re-applies when a tile is shown. The NODE is
             // only written for what is on screen: a hidden node's transform is not read by
@@ -1720,7 +1799,8 @@ namespace tiles3d
             // above, which is exactly the stale-transform case this split creates.
             if ( node->is_visible() )
             {
-                node->set_transform( toGodotTransform( *tile->worldMatrix ) );
+                node->set_transform( toGodotTransform(
+                    tile->contentMatrix.value_or( *tile->worldMatrix ) ) );
             }
         }
 
@@ -2131,6 +2211,14 @@ namespace tiles3d
                    ? math::transformPoint( model, dataset_center_raw_ )
                    : math::transformPoint( math::multiply( model, root->transform ),
                                            dataset_center_raw_ );
+    }
+
+    math::Vec3 Tileset3D::unrebased_dataset_center_local() const
+    {
+        // The implicit origin is a pure translation baked into the model matrix, so adding it
+        // back to the rendered centre recovers the original ECEF-sized number exactly.
+        return implicit_origin_active_ ? current_dataset_center_local() + implicit_origin_
+                                       : current_dataset_center_local();
     }
 
     godot::Vector3 Tileset3D::get_dataset_center_local() const
@@ -3128,10 +3216,17 @@ namespace tiles3d
             ++uploaded;
 
             const math::Mat4 world = tile.worldMatrix.value_or( math::identity() );
-            const ContentNode created = assembleContentNode( *load.prepared, world );
+            // Compose the tile transform, the implicit render-origin shift and the content
+            // root (up-axis correction + RTC_CENTER) in double, then narrow once in
+            // assembleContentNode. Culling still uses worldMatrix, which does not carry the
+            // RTC translation because the bounding volumes already include it.
+            const math::Mat4 placement = math::multiply( world, load.prepared->rootTransform );
+            tile.contentMatrix = placement;
+            const ContentNode created = assembleContentNode( *load.prepared, placement );
 
             if ( !created )
             {
+                tile.contentMatrix.reset();
                 tile.loadErrorCount += 1;
 
                 if ( tile.loadErrorCount >= 3 )
@@ -3235,7 +3330,14 @@ namespace tiles3d
                 // that is on screen, and it is what keeps content right if the georeference or
                 // this node moved after the tile was loaded.
                 node->set_visible( true );
-                if ( tile->worldMatrix.has_value() )
+                // The placement matrix is the double-precision composition of world matrix,
+                // implicit render origin and content root. Writing the bare world matrix here
+                // would drop the origin shift and the RTC translation on the very next frame.
+                if ( tile->contentMatrix.has_value() )
+                {
+                    node->set_transform( toGodotTransform( *tile->contentMatrix ) );
+                }
+                else if ( tile->worldMatrix.has_value() )
                 {
                     node->set_transform( toGodotTransform( *tile->worldMatrix ) );
                 }

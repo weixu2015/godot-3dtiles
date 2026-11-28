@@ -121,18 +121,24 @@ namespace tiles3d
                                              core::ModelUpAxis upAxis );
 
     /// Instantiates the scene nodes for prepared content and places the result in the render
-    /// frame.
+    /// frame. `placementMatrix` must already be the full double-precision composition of the
+    /// tile's world matrix, the render origin shift and `PreparedContent::rootTransform`; the
+    /// caller owns that composition so the same matrix can be re-applied after an origin shift.
+    /// This function narrows it to float32 exactly once, on the wrapper node.
     ///
     /// MUST run on the main thread: it creates Node instances and parents them.
     ContentNode assembleContentNode( const PreparedContent &prepared,
-                                     const math::Mat4 &worldMatrix );
+                                     const math::Mat4 &placementMatrix );
 
     /// Convenience: decode + prepare + assemble in one call, for callers that have the bytes
     /// in hand and no reason to split the stages. Equivalent to calling the three in order.
     ///
     /// Transform layout of the result:
-    ///   wrapper.transform  = worldMatrix
-    ///   gltfRoot.transform = <up axis correction> with origin at RTC_CENTER
+    ///   wrapper.transform  = worldMatrix * (<up axis correction> with origin at RTC_CENTER)
+    ///   gltfRoot.transform = identity
+    ///
+    /// Both are composed in double before the single narrowing to float32, so an ECEF-sized
+    /// RTC_CENTER is never quantised on its own node.
     ///
     /// The correction depends on `upAxis`, which comes from the tileset's
     /// `asset.gltfUpAxis`:

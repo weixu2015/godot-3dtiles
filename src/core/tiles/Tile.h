@@ -191,6 +191,15 @@ namespace tiles3d::core
         /// Accumulated world matrix from the last traversal. Unset before the first one.
         std::optional<math::Mat4> worldMatrix;
 
+        /// Full glTF-local -> node-local transform for this tile's content, composed in double
+        /// as (render origin)^-1 * worldMatrix * contentRootTransform, and narrowed exactly
+        /// once when it is written to the renderer node. Kept apart from worldMatrix because
+        /// culling needs the latter unshifted (bounding volumes already carry the RTC-scale
+        /// position) while the renderer must place nodes at dataset scale: applying the
+        /// content-root translation as a separate float32 node transform is what quantises
+        /// an ECEF-sized RTC_CENTER to ~0.5 m and cracks adjacent tiles apart.
+        std::optional<math::Mat4> contentMatrix;
+
         // ------------------------------------------------------------------
         // Traversal scratch. Written on every visit by the scheduler; meaningless between
         // traversals. Kept on the tile rather than in a side table because the scheduler
